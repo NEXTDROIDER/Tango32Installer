@@ -248,7 +248,7 @@ class MainActivity : ComponentActivity() {
             val remote = "/data/local/tmp/tango-installer-${System.currentTimeMillis()}.apk"
             val source = staged.absolutePath.replace("'", "'\\''")
             val target = remote.replace("'", "'\\''")
-            val command = "cp '$source' '$target' && chmod 0644 '$target' && (restorecon '$target' 2>/dev/null || true) && pm install --bypass-low-target-sdk-block -r '$target'; code=\\$?; rm -f '$target'; exit \\$code"
+            val command = "cp '$source' '$target' && chmod 0644 '$target' && (restorecon '$target' 2>/dev/null || true) && pm install --bypass-low-target-sdk-block -r '$target'; code=\$?; rm -f '$target'; exit \$code"
             val process = ProcessBuilder("su", "-c", command).redirectErrorStream(true).start()
             val output = process.inputStream.bufferedReader().readText()
             val exit = process.waitFor()
