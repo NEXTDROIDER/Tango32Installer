@@ -15,7 +15,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Android
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Security
-import androidx.compose.material.icons.filled.УстановитьMobile
+import androidx.compose.material.icons.filled.InstallMobile
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material3.*
@@ -42,14 +42,14 @@ private val Muted = Color(0xFFAAB5A7)
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { УстановитьerApp(intent?.data) }
+        setContent { InstallerApp(intent?.data) }
     }
 
     @Composable
-    private fun УстановитьerApp(incomingUri: Uri?) {
+    private fun InstallerApp(incomingUri: Uri?) {
         val scope = rememberCoroutineScope()
         var selectedUri by remember { mutableStateOf<Uri?>(null) }
-        var apkName by remember { mutableStateOf("APK Установитьer") }
+        var apkName by remember { mutableStateOf("APK Installer") }
         var apkPackage by remember { mutableStateOf("") }
         var apkIcon by remember { mutableStateOf<Drawable?>(null) }
         var confirm by remember { mutableStateOf(false) }
@@ -107,9 +107,9 @@ class MainActivity : ComponentActivity() {
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Spacer(Modifier.height(34.dp))
-                    Icon(Icons.Default.УстановитьMobile, null, tint = Accent, modifier = Modifier.size(58.dp))
+                    Icon(Icons.Default.InstallMobile, null, tint = Accent, modifier = Modifier.size(58.dp))
                     Spacer(Modifier.height(14.dp))
-                    Text("Tango Установитьer", fontSize = 27.sp, fontWeight = FontWeight.Bold, color = MainText)
+                    Text("Tango Installer", fontSize = 27.sp, fontWeight = FontWeight.Bold, color = MainText)
                     Text("Установка APK с обходом ограничения SDK", color = Muted, fontSize = 14.sp)
                     Spacer(Modifier.height(30.dp))
 
@@ -167,7 +167,7 @@ class MainActivity : ComponentActivity() {
 
                     Spacer(Modifier.weight(1f))
                     Text("pm install --bypass-low-target-sdk-block", color = Muted, fontSize = 11.sp)
-                    Text("Tango Установитьer • experimental", color = Muted.copy(alpha = .65f), fontSize = 11.sp)
+                    Text("Tango Installer • experimental", color = Muted.copy(alpha = .65f), fontSize = 11.sp)
                 }
             }
 
@@ -226,7 +226,7 @@ class MainActivity : ComponentActivity() {
                     title = { Text(apkName, color = MainText) },
                     text = {
                         Column {
-                            Text("Установитьing…", color = MainText)
+                            Text("Установка…", color = MainText)
                             Spacer(Modifier.height(18.dp))
                             LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = Accent)
                         }
@@ -253,7 +253,7 @@ class MainActivity : ComponentActivity() {
             val output = process.inputStream.bufferedReader().readText()
             val exit = process.waitFor()
             val ok = exit == 0 && output.contains("Success")
-            (ok to (output.trim().ifBlank { if (ok) "Success" else "Установитьer exited with code $exit" }))
+            (ok to (output.trim().ifBlank { if (ok) "Success" else "Installer exited with code $exit" }))
         } catch (e: Exception) {
             false to ("Ошибка: ${e.message ?: e.javaClass.simpleName}")
         } finally {
