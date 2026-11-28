@@ -119,7 +119,7 @@ class MainActivity : ComponentActivity() {
                 moduleState = if (result.second.contains("MODULE_LOADED")) "Tango32 загружен" else if (result.second.contains("MODULE_NOT_LOADED")) "Tango32 не загружен" else "Не удалось определить"
                 modulePath = result.second.lineSequence().firstOrNull { it.startsWith("MODULE_PATH:") }?.substringAfter(":")?.trim().orEmpty().ifBlank { "—" }
                 logs = result.second.ifBlank { "Нет вывода (код ${result.first})" }
-                installedApps = result.second.substringAfter("--- Third-party installed apps ---", "").lineSequence().map { it.trim() }.filter { it.isNotBlank() && !it.startsWith("---") }.distinct().map { pkg -> try { packageManager.getApplicationInfo(pkg, 0).loadLabel(packageManager).toString() + " " + pkg } catch (_: Exception) { pkg } }.sorted()
+                installedApps = result.second.substringAfter("--- Third-party installed apps ---", "").lineSequence().map { it.trim() }.filter { it.isNotBlank() && !it.startsWith("---") }.distinct().toList().map { pkg -> try { packageManager.getApplicationInfo(pkg, 0).loadLabel(packageManager).toString() + " " + pkg } catch (_: Exception) { pkg } }.sorted()
                 busy = false
             }
         }
@@ -144,29 +144,62 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        data class UpdateInfo(val url: String, val sha: String, val tag: String, val kernel: String, val localSha: String)
+
         fun checkUpdate() {
             if (updateBusy) return
             updateBusy = true
             scope.launch {
-                val data = withContext(Dispatchers.IO) {
+                val result: Pair<UpdateInfo?, String> = withContext(Dispatchers.IO) {
                     try {
-                        val jsonText = URL("https://api.github.com/repos/NEXTDROIDER/tango32-android-ksu/releases/latest").openConnection().apply { connectTimeout=15000; readTimeout=15000 }.getInputStream().bufferedReader().use { it.readText() }
-                        val release = JSONObject(jsonText); val assets = release.getJSONArray("assets")
-                        var koUrl = ""; var koSha = ""; var kernelUrl = ""
-                        for (i in 0 until assets.length()) { val a=assets.getJSONObject(i); when(a.getString("name")) { "tango32.ko" -> { koUrl=a.getString("browser_download_url"); koSha=a.optString("digest").removePrefix("sha256:") }; "kernel-release.txt" -> kernelUrl=a.getString("browser_download_url") } }
-                        if (koUrl.isBlank() || koSha.isBlank() || kernelUrl.isBlank()) error("Release missing module/checksum/kernel metadata")
-                        val releaseKernel=URL(kernelUrl).openConnection().apply { connectTimeout=15000; readTimeout=15000 }.getInputStream().bufferedReader().use { it.readText().trim() }
-                        val local=runRoot("p=$(find /data/adb/modules /data/adb/modules_update -type f -name tango32.ko 2>/dev/null | head -n 1); [ -n \\"$p\\" ] && sha256sum \\"$p\\" || echo MODULE_NOT_FOUND")
-                        val localSha=local.second.lineSequence().firstOrNull()?.substringBefore(' ')?.trim().orEmpty()
-                        Triple(koUrl to koSha, release.tag_name to releaseKernel, localSha)
-                    } catch(e:Exception) { null to (e.message ?: "Update check error") }
+                        val jsonText = URL("https://api.github.com/repos/NEXTDROIDER/tango32-android-ksu/releases/latest")
+                            .openConnection().apply { connectTimeout = 15000; readTimeout = 15000 }
+                            .getInputStream().bufferedReader().use { it.readText() }
+                        val release = JSONObject(jsonText)
+                        val assets = release.getJSONArray("assets")
+                        var moduleUrl = ""
+                        var moduleSha = ""
+                        var kernelUrl = ""
+                        for (i in 0 until assets.length()) {
+                            val asset = assets.getJSONObject(i)
+                            when (asset.getString("name")) {
+                                "tango32.ko" -> {
+                                    moduleUrl = asset.getString("browser_download_url")
+                                    moduleSha = asset.optString("digest").removePrefix("sha256:")
+                                }
+                                "kernel-release.txt" -> kernelUrl = asset.getString("browser_download_url")
+                            }
+                        }
+                        if (moduleUrl.isBlank() || moduleSha.isBlank() || kernelUrl.isBlank()) {
+                            error("Release missing tango32.ko, SHA256 digest, or kernel-release.txt")
+                        }
+                        val releaseKernel = URL(kernelUrl).openConnection()
+                            .apply { connectTimeout = 15000; readTimeout = 15000 }
+                            .getInputStream().bufferedReader().use { it.readText().trim() }
+                        val localResult = runRoot("p=\$(find /data/adb/modules /data/adb/modules_update -type f -name tango32.ko 2>/dev/null | head -n 1); if [ -n \"\$p\" ]; then sha256sum \"\$p\"; else echo MODULE_NOT_FOUND; fi")
+                        val localSha = localResult.second.lineSequence().firstOrNull()?.substringBefore(' ')?.trim().orEmpty()
+                        UpdateInfo(moduleUrl, moduleSha, release.optString("tag_name", "latest"), releaseKernel, localSha) to ""
+                    } catch (e: Exception) {
+                        null to (e.message ?: e.javaClass.simpleName)
+                    }
                 }
-                if(data.first != null) {
-                    latestKoUrl=data.first.first; latestKoSha=data.first.second; latestTag=data.second.first; latestKernel=data.second.second
-                    updateAvailable=data.third != latestKoSha
-                    updateState=when { latestKernel != kernelRelease -> "Новая сборка для ядра $latestKernel; текущее $kernelRelease. Не устанавливаю несовместимую версию."; data.third == "MODULE_NOT_FOUND" -> "Release $latestTag найден, локальный модуль не обнаружен."; updateAvailable -> "Есть обновление $latestTag: SHA256 отличается."; else -> "Модуль актуален: SHA256 совпадает." }
-                } else updateState="Ошибка проверки: ${data.second}"
-                updateBusy=false
+                val info = result.first
+                if (info != null) {
+                    latestKoUrl = info.url
+                    latestKoSha = info.sha
+                    latestTag = info.tag
+                    latestKernel = info.kernel
+                    updateAvailable = info.localSha != info.sha
+                    updateState = when {
+                        info.kernel != kernelRelease -> "Release kernel $info.kernel; current kernel $kernelRelease. Compatibility check blocked update."
+                        info.localSha == "MODULE_NOT_FOUND" -> "Release $info.tag found, installed module not found."
+                        updateAvailable -> "Update $info.tag available: SHA256 differs."
+                        else -> "Module is up to date: SHA256 matches."
+                    }
+                } else {
+                    updateState = "Update check failed: ${result.second}"
+                }
+                updateBusy = false
             }
         }
         fun downloadUpdate() {
@@ -305,18 +338,46 @@ class MainActivity : ComponentActivity() {
                 }
             }
             if (confirm && selectedUri != null) {
-                AlertDialog(onDismissRequest = { confirm = false }, containerColor = Panel,
-                    title = { Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (apkIcon != null) androidx.compose.foundation.Image(bitmap = drawableToBitmap(apkIcon!!), contentDescription = null, modifier = Modifier.size(44.dp))
-                        else Icon(Icons.Default.Android, null, tint = Accent, modifier = Modifier.size(44.dp))
-                        Spacer(Modifier.width(10.dp)); Text(apkName, color = MainText)
-                    } },
-                    text = { Column { Text("Установить APK как обычное приложение?", color = MainText); if (apkPackage.isNotBlank()) Text(apkPackage, color = Muted, fontSize = 12.sp) } },
-                    confirmButton = { TextButton(onClick = { confirm = false; installing = true; scope.launch {
-                        val outcome = installUri(selectedUri!!)
-                        success = outcome.first; resultText = outcome.second; installing = false; finished = true
-                    } }) { Text("Установить", color = Accent) },
-                    dismissButton = { TextButton(onClick = { confirm = false }) { Text("Отмена", color = Accent) } }
+                AlertDialog(
+                    onDismissRequest = { confirm = false },
+                    containerColor = Panel,
+                    title = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (apkIcon != null) {
+                                androidx.compose.foundation.Image(
+                                    bitmap = drawableToBitmap(apkIcon!!),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(44.dp)
+                                )
+                            } else {
+                                Icon(Icons.Default.Android, null, tint = Accent, modifier = Modifier.size(44.dp))
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            Text(apkName, color = MainText)
+                        }
+                    },
+                    text = {
+                        Column {
+                            Text("Установить APK как обычное приложение?", color = MainText)
+                            if (apkPackage.isNotBlank()) Text(apkPackage, color = Muted, fontSize = 12.sp)
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            confirm = false
+                            installing = true
+                            scope.launch {
+                                val outcome = installUri(selectedUri!!)
+                                success = outcome.first
+                                resultText = outcome.second
+                                installing = false
+                                finished = true
+                            }
+                        }) { Text("Установить", color = Accent) }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { confirm = false }) { Text("Отмена", color = Accent) }
+                    }
                 )
             }
             if (installing) AlertDialog(onDismissRequest = {}, containerColor = Panel, title = { Text(apkName, color = MainText) }, text = { Column {
