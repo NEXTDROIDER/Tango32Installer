@@ -119,7 +119,7 @@ class MainActivity : ComponentActivity() {
                 moduleState = if (result.second.contains("MODULE_LOADED")) "Tango32 загружен" else if (result.second.contains("MODULE_NOT_LOADED")) "Tango32 не загружен" else "Не удалось определить"
                 modulePath = result.second.lineSequence().firstOrNull { it.startsWith("MODULE_PATH:") }?.substringAfter(":")?.trim().orEmpty().ifBlank { "—" }
                 logs = result.second.ifBlank { "Нет вывода (код ${result.first})" }
-                installedApps = result.second.substringAfter("--- Third-party installed apps ---", "").lineSequence().map { it.trim() }.filter { it.isNotBlank() && !it.startsWith("---") }.distinct().sorted()
+                installedApps = result.second.substringAfter("--- Third-party installed apps ---", "").lineSequence().map { it.trim() }.filter { it.isNotBlank() && !it.startsWith("---") }.distinct().map { pkg -> try { packageManager.getApplicationInfo(pkg, 0).loadLabel(packageManager).toString() + " " + pkg } catch (_: Exception) { pkg } }.sorted()
                 busy = false
             }
         }
@@ -215,7 +215,7 @@ class MainActivity : ComponentActivity() {
             } catch (_: Exception) {}
         }
 
-        LaunchedEffect(Unit) { refresh() }
+        LaunchedEffect(Unit) { refresh(); checkUpdate() }
         LaunchedEffect(incomingUri) { incomingUri?.let { inspectUri(it) } }
         val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let { inspectUri(it) } }
 
@@ -280,6 +280,11 @@ class MainActivity : ComponentActivity() {
                             }
                             Spacer(Modifier.height(8.dp))
                             Text(logs, color = Muted, fontSize = 12.sp)
+                            Spacer(Modifier.height(8.dp))
+                            OutlinedButton(onClick = {
+                                val clipboard = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Tango32 logs", logs))
+                            }, modifier = Modifier.fillMaxWidth()) { Text("Скопировать логи") }
                         }
                     }
                     Spacer(Modifier.height(14.dp))
