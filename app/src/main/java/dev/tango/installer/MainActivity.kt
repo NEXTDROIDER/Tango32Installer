@@ -150,53 +150,36 @@ class MainActivity : ComponentActivity() {
             scope.launch {
                 val outcome = withContext(Dispatchers.IO) {
                     try {
-                        val jsonText = URL("https://api.github.com/repos/NEXTDROIDER/tango32-android-ksu/releases/latest")
-                            .openConnection().apply { connectTimeout = 15000; readTimeout = 15000 }
-                            .getInputStream().bufferedReader().use { it.readText() }
+                        val jsonText = URL("https://api.github.com/repos/NEXTDROIDER/tango32-android-ksu/releases/latest").openConnection().apply { connectTimeout = 15000; readTimeout = 15000 }.getInputStream().bufferedReader().use { it.readText() }
                         val release = JSONObject(jsonText)
                         val assets = release.getJSONArray("assets")
-                        var koUrl = ""
-                        var koSha = ""
-                        var kernelUrl = ""
+                        var koUrl = ""; var koSha = ""; var kernelUrl = ""
                         for (i in 0 until assets.length()) {
                             val asset = assets.getJSONObject(i)
                             when (asset.getString("name")) {
-                                "tango32.ko" -> {
-                                    koUrl = asset.getString("browser_download_url")
-                                    koSha = asset.optString("digest").removePrefix("sha256:")
-                                }
+                                "tango32.ko" -> { koUrl = asset.getString("browser_download_url"); koSha = asset.optString("digest").removePrefix("sha256:") }
                                 "kernel-release.txt" -> kernelUrl = asset.getString("browser_download_url")
                             }
                         }
-                        if (koUrl.isBlank() || koSha.isBlank() || kernelUrl.isBlank()) {
-                            error("Release missing module/checksum/kernel metadata")
-                        }
-                        val releaseKernel = URL(kernelUrl).openConnection()
-                            .apply { connectTimeout = 15000; readTimeout = 15000 }
-                            .getInputStream().bufferedReader().use { it.readText().trim() }
+                        if (koUrl.isBlank() || koSha.isBlank() || kernelUrl.isBlank()) error("Release missing module/checksum/kernel metadata")
+                        val releaseKernel = URL(kernelUrl).openConnection().apply { connectTimeout = 15000; readTimeout = 15000 }.getInputStream().bufferedReader().use { it.readText().trim() }
                         val localResult = runRoot("p=\$(find /data/adb/modules /data/adb/modules_update -type f -name tango32.ko 2>/dev/null | head -n 1); [ -n \\"\$p\\" ] && sha256sum \\"\$p\\" || echo MODULE_NOT_FOUND")
                         val localSha = localResult.second.lineSequence().firstOrNull()?.substringBefore(' ')?.trim().orEmpty()
-                        Triple(koUrl to koSha, release.getString("tag_name") to releaseKernel, localSha)
-                    } catch (e: Exception) {
-                        null to (e.message ?: "Update check error")
-                    }
+                        Triple(koUrl to koSha, release.getString("tag_name") to releaseKernel, localSha) to null
+                    } catch (e: Exception) { null to (e.message ?: "Update check error") }
                 }
                 val payload = outcome.first
                 if (payload != null) {
-                    latestKoUrl = payload.first
-                    latestKoSha = payload.second
-                    latestTag = outcome.second.first
-                    latestKernel = outcome.second.second
-                    updateAvailable = outcome.third != latestKoSha
+                    latestKoUrl = payload.first.first; latestKoSha = payload.first.second
+                    latestTag = payload.second.first; latestKernel = payload.second.second
+                    updateAvailable = payload.third != latestKoSha
                     updateState = when {
                         latestKernel != kernelRelease -> "Новая сборка для ядра $latestKernel; текущее $kernelRelease. Не устанавливаю несовместимую версию."
-                        outcome.third == "MODULE_NOT_FOUND" -> "Release $latestTag найден, локальный модуль не обнаружен."
+                        payload.third == "MODULE_NOT_FOUND" -> "Release $latestTag найден, локальный модуль не обнаружен."
                         updateAvailable -> "Есть обновление $latestTag: SHA256 отличается."
                         else -> "Модуль актуален: SHA256 совпадает."
                     }
-                } else {
-                    updateState = "Ошибка проверки: ${outcome.second}"
-                }
+                } else updateState = "Ошибка проверки: ${outcome.second}"
                 updateBusy = false
             }
         }
