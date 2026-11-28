@@ -1,0 +1,62 @@
+# Manual local build for Tango32Installer
+# Usage: make -f makefile-manually [target]
+
+SHELL := /bin/sh
+.DEFAULT_GOAL := help
+
+GRADLE ?= gradle
+ADB ?= adb
+PROJECT := Tango32Installer
+DEBUG_APK := app/build/outputs/apk/debug/app-debug.apk
+RELEASE_APK := app/build/outputs/apk/release/app-release-unsigned.apk
+
+.PHONY: help check-env debug release install clean
+
+help:
+	@echo "Tango32Installer manual build"
+	@echo ""
+	@echo "Targets:"
+	@echo "  help        Show this help"
+	@echo "  check-env   Check Java and Gradle availability"
+	@echo "  debug       Build debug APK"
+	@echo "  release     Build unsigned release APK"
+	@echo "  install     Build debug APK and install using adb"
+	@echo "  clean       Remove build outputs"
+	@echo ""
+	@echo "Example: make -f makefile-manually debug"
+
+check-env:
+	@command -v java >/dev/null 2>&1 || { echo "ERROR: Java not found. Install JDK 17."; exit 1; }
+	@java -version
+	@if [ -x ./gradlew ]; then \
+		echo "Using Gradle Wrapper: ./gradlew"; \
+	elif command -v "$(GRADLE)" >/dev/null 2>&1; then \
+		echo "Using system Gradle: $(GRADLE)"; \
+		$(GRADLE) --version; \
+	else \
+		echo "ERROR: Gradle not found and no ./gradlew wrapper exists."; \
+		echo "Install Gradle 8.9 and retry, or add the Gradle Wrapper."; exit 1; \
+	fi
+	@echo "Note: Android SDK with API 35 is required."
+
+debug: check-env
+	@if [ -x ./gradlew ]; then ./gradlew --no-daemon assembleDebug; else $(GRADLE) --no-daemon assembleDebug; fi
+	@test -f "$(DEBUG_APK)" || { echo "ERROR: APK not found at $(DEBUG_APK)"; exit 1; }
+	@echo ""
+	@echo "BUILD SUCCESS"
+	@echo "APK: $(DEBUG_APK)"
+
+release: check-env
+	@if [ -x ./gradlew ]; then ./gradlew --no-daemon assembleRelease; else $(GRADLE) --no-daemon assembleRelease; fi
+	@test -f "$(RELEASE_APK)" || { echo "ERROR: APK not found at $(RELEASE_APK)"; exit 1; }
+	@echo ""
+	@echo "BUILD SUCCESS (unsigned release APK)"
+	@echo "APK: $(RELEASE_APK)"
+	@echo "This APK must be signed before distribution."
+
+install: debug
+	@command -v "$(ADB)" >/dev/null 2>&1 || { echo "ERROR: adb not found. Install Android Platform Tools."; exit 1; }
+	@$(ADB) install -r "$(DEBUG_APK)"
+
+clean:
+	@if [ -x ./gradlew ]; then ./gradlew --no-daemon clean; elif command -v "$(GRADLE)" >/dev/null 2>&1; then $(GRADLE) --no-daemon clean; else rm -rf app/build build; fi
