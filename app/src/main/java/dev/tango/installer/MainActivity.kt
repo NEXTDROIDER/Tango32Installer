@@ -10,6 +10,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Android
@@ -18,6 +20,10 @@ import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.InstallMobile
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Error
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -42,12 +48,18 @@ private val Muted = Color(0xFFAAB5A7)
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { InstallerApp(intent?.data) }
+        setContent { RootManagerApp(intent?.data) }
     }
 
     @Composable
-    private fun InstallerApp(incomingUri: Uri?) {
+    private fun RootManagerApp(incomingUri: Uri?) {
         val scope = rememberCoroutineScope()
+        var rootState by remember { mutableStateOf("Проверка root…") }
+        var moduleState by remember { mutableStateOf("Не проверено") }
+        var kernelRelease by remember { mutableStateOf("—") }
+        var modulePath by remember { mutableStateOf("—") }
+        var busy by remember { mutableStateOf(false) }
+        var logs by remember { mutableStateOf("Нажмите «Обновить» для проверки состояния.") }
         var selectedUri by remember { mutableStateOf<Uri?>(null) }
         var apkName by remember { mutableStateOf("APK Installer") }
         var apkPackage by remember { mutableStateOf("") }
@@ -58,6 +70,62 @@ class MainActivity : ComponentActivity() {
         var success by remember { mutableStateOf(false) }
         var resultText by remember { mutableStateOf("") }
 
+        suspend fun runRoot(command: String): Pair<Int, String> = withContext(Dispatchers.IO) {
+            try {
+                val p = ProcessBuilder("su", "-c", command).redirectErrorStream(true).start()
+                val output = p.inputStream.bufferedReader().readText()
+                p.waitFor() to output.trim()
+            } catch (e: Exception) {
+                -1 to (e.message ?: e.javaClass.simpleName)
+            }
+        }
+
+        fun refresh() {
+            if (busy) return
+            busy = true
+            scope.launch {
+                val result = runRoot("""
+                    echo ROOT_OK
+                    echo KERNEL_RELEASE:$(uname -r)
+                    if grep -q '^tango32 ' /proc/modules; then echo MODULE_LOADED; else echo MODULE_NOT_LOADED; fi
+                    p=$(find /data/adb/modules /data/adb/modules_update -type f -name tango32.ko 2>/dev/null | head -n 1)
+                    [ -n "$p" ] && echo MODULE_PATH:$p || echo MODULE_PATH:NOT_FOUND
+                    echo
+                    echo '--- Tango32 kernel messages ---'
+                    dmesg 2>/dev/null | grep -i tango32 | tail -n 50
+                    echo
+                    echo '--- Module log ---'
+                    cat /data/local/tmp/tango32-ksu.log 2>/dev/null || true
+                """.trimIndent())
+                rootState = if (result.first == 0 && result.second.contains("ROOT_OK")) "Root доступ предоставлен" else "Root недоступен"
+                kernelRelease = result.second.lineSequence().firstOrNull { it.startsWith("KERNEL_RELEASE:") }?.substringAfter(":")?.trim().orEmpty().ifBlank { "—" }
+                moduleState = if (result.second.contains("MODULE_LOADED")) "Tango32 загружен" else if (result.second.contains("MODULE_NOT_LOADED")) "Tango32 не загружен" else "Не удалось определить"
+                modulePath = result.second.lineSequence().firstOrNull { it.startsWith("MODULE_PATH:") }?.substringAfter(":")?.trim().orEmpty().ifBlank { "—" }
+                logs = result.second.ifBlank { "Нет вывода (код ${result.first})" }
+                busy = false
+            }
+        }
+
+        fun moduleAction(load: Boolean) {
+            if (busy) return
+            busy = true
+            scope.launch {
+                val cmd = if (load) """
+                    if grep -q '^tango32 ' /proc/modules; then echo 'Tango32 already loaded'; exit 0; fi
+                    p=$(find /data/adb/modules /data/adb/modules_update -type f -name tango32.ko 2>/dev/null | head -n 1)
+                    if [ -z "$p" ]; then echo 'ERROR: tango32.ko not found in KernelSU module folders'; exit 1; fi
+                    insmod "$p"
+                """.trimIndent() else """
+                    if ! grep -q '^tango32 ' /proc/modules; then echo 'Tango32 is not loaded'; exit 0; fi
+                    rmmod tango32
+                """.trimIndent()
+                val result = runRoot(cmd)
+                logs = (if (result.first == 0) "Команда выполнена." else "Команда завершилась с кодом ${result.first}.") + "\n" + result.second
+                busy = false
+                refresh()
+            }
+        }
+
         fun inspectUri(uri: Uri) {
             selectedUri = uri
             apkName = uri.lastPathSegment?.substringAfterLast('/') ?: "Выбранный APK"
@@ -65,18 +133,11 @@ class MainActivity : ComponentActivity() {
             apkIcon = null
             finished = false
             confirm = true
-            try {
-                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            } catch (_: Exception) {}
+            try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) {}
             try {
                 val temp = File(cacheDir, "inspect.apk")
-                contentResolver.openInputStream(uri)?.use { input ->
-                    FileOutputStream(temp).use { output -> input.copyTo(output) }
-                }
-                val info = packageManager.getPackageArchiveInfo(
-                    temp.absolutePath,
-                    PackageManager.GET_ACTIVITIES or PackageManager.GET_META_DATA
-                )
+                contentResolver.openInputStream(uri)?.use { input -> FileOutputStream(temp).use { output -> input.copyTo(output) } }
+                val info = packageManager.getPackageArchiveInfo(temp.absolutePath, PackageManager.GET_ACTIVITIES or PackageManager.GET_META_DATA)
                 if (info != null) {
                     apkName = info.applicationInfo?.loadLabel(packageManager)?.toString() ?: apkName
                     apkPackage = info.packageName ?: ""
@@ -88,152 +149,88 @@ class MainActivity : ComponentActivity() {
             } catch (_: Exception) {}
         }
 
+        LaunchedEffect(Unit) { refresh() }
         LaunchedEffect(incomingUri) { incomingUri?.let { inspectUri(it) } }
+        val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let { inspectUri(it) } }
 
-        val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            uri?.let { inspectUri(it) }
-        }
-
-        MaterialTheme(
-            colorScheme = darkColorScheme(
-                background = Bg, surface = Panel, primary = Accent,
-                onPrimary = Color(0xFF21301D), onSurface = MainText,
-                secondary = Accent, surfaceVariant = Color(0xFF263126)
-            )
-        ) {
+        MaterialTheme(colorScheme = darkColorScheme(background = Bg, surface = Panel, primary = Accent, onPrimary = Color(0xFF21301D), onSurface = MainText, secondary = Accent, surfaceVariant = Color(0xFF263126))) {
             Surface(Modifier.fillMaxSize(), color = Bg) {
-                Column(
-                    Modifier.fillMaxSize().padding(22.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Spacer(Modifier.height(34.dp))
-                    Icon(Icons.Default.InstallMobile, null, tint = Accent, modifier = Modifier.size(58.dp))
+                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Spacer(Modifier.height(20.dp))
+                    Icon(Icons.Default.Security, null, tint = Accent, modifier = Modifier.size(56.dp))
+                    Text("Tango32 Root Manager", fontSize = 25.sp, fontWeight = FontWeight.Bold, color = MainText)
+                    Text("KernelSU • управление модулем", color = Muted, fontSize = 14.sp)
+                    Spacer(Modifier.height(20.dp))
+                    Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(22.dp), modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(18.dp)) {
+                            Text(rootState, color = Accent, fontWeight = FontWeight.SemiBold)
+                            Spacer(Modifier.height(8.dp))
+                            Text(moduleState, color = MainText, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                            Spacer(Modifier.height(6.dp))
+                            Text("Kernel: $kernelRelease", color = Muted)
+                            Text("Путь модуля: $modulePath", color = Muted, fontSize = 12.sp)
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                        Button(onClick = { moduleAction(true) }, enabled = !busy, modifier = Modifier.weight(1f).height(52.dp), shape = RoundedCornerShape(15.dp)) {
+                            Icon(Icons.Default.PlayArrow, null); Spacer(Modifier.width(5.dp)); Text("Загрузить")
+                        }
+                        OutlinedButton(onClick = { moduleAction(false) }, enabled = !busy, modifier = Modifier.weight(1f).height(52.dp), shape = RoundedCornerShape(15.dp)) {
+                            Icon(Icons.Default.Stop, null); Spacer(Modifier.width(5.dp)); Text("Выгрузить")
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(onClick = { refresh() }, enabled = !busy, modifier = Modifier.fillMaxWidth().height(50.dp), shape = RoundedCornerShape(15.dp)) {
+                        Icon(Icons.Default.Refresh, null); Spacer(Modifier.width(8.dp)); Text("Обновить статус и логи")
+                    }
                     Spacer(Modifier.height(14.dp))
-                    Text("Tango Installer", fontSize = 27.sp, fontWeight = FontWeight.Bold, color = MainText)
-                    Text("Установка APK с обходом ограничения SDK", color = Muted, fontSize = 14.sp)
-                    Spacer(Modifier.height(30.dp))
-
-                    Card(colors = CardDefaults.cardColors(containerColor = Panel),
-                        shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
-                        Column(Modifier.padding(20.dp)) {
+                    Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(16.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Default.Security, null, tint = Accent, modifier = Modifier.size(26.dp))
-                                Spacer(Modifier.width(12.dp))
-                                Column {
-                                    Text("Root / KernelSU", fontWeight = FontWeight.SemiBold, color = MainText)
-                                    Text("Требуется разрешение root", color = Muted, fontSize = 13.sp)
-                                }
+                                Icon(Icons.Default.Terminal, null, tint = Accent)
+                                Spacer(Modifier.width(8.dp))
+                                Text("Диагностика", fontWeight = FontWeight.Bold, color = MainText)
                             }
-                            Spacer(Modifier.height(16.dp))
-                            Text(
-                                "Выберите APK. Файл будет скопирован в /data/local/tmp и установлен с обходом ограничения старого SDK.",
-                                color = Muted
-                            )
+                            Spacer(Modifier.height(8.dp))
+                            Text(logs, color = Muted, fontSize = 12.sp)
                         }
                     }
-                    Spacer(Modifier.height(18.dp))
-
-                    Button(
-                        onClick = { picker.launch(arrayOf("application/vnd.android.package-archive")) },
-                        modifier = Modifier.fillMaxWidth().height(58.dp),
-                        shape = RoundedCornerShape(18.dp)
-                    ) {
-                        Icon(Icons.Default.FolderOpen, null)
-                        Spacer(Modifier.width(10.dp))
-                        Text("Выбрать APK", fontSize = 17.sp)
-                    }
-
-                    if (finished) {
-                        Spacer(Modifier.height(18.dp))
-                        Card(colors = CardDefaults.cardColors(containerColor = Panel),
-                            shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
-                            Column(Modifier.padding(18.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(
-                                        if (success) Icons.Default.CheckCircle else Icons.Default.Error,
-                                        null, tint = if (success) Accent else Color(0xFFFF8A80)
-                                    )
-                                    Spacer(Modifier.width(10.dp))
-                                    Text(
-                                        if (success) "Установка завершена" else "Ошибка установки",
-                                        fontWeight = FontWeight.Bold, color = MainText
-                                    )
-                                }
-                                Spacer(Modifier.height(10.dp))
-                                Text(resultText, color = Muted)
+                    Spacer(Modifier.height(14.dp))
+                    Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(16.dp)) {
+                            Text("Установка APK", fontWeight = FontWeight.Bold, color = MainText)
+                            Spacer(Modifier.height(6.dp))
+                            Text("Установка обычным способом в /data/app. Системные разделы не изменяются.", color = Muted, fontSize = 13.sp)
+                            Spacer(Modifier.height(10.dp))
+                            Button(onClick = { picker.launch(arrayOf("application/vnd.android.package-archive")) }, modifier = Modifier.fillMaxWidth()) {
+                                Icon(Icons.Default.FolderOpen, null); Spacer(Modifier.width(8.dp)); Text("Выбрать APK")
                             }
+                            if (finished) Text(resultText, color = if (success) Accent else Color(0xFFFF8A80), modifier = Modifier.padding(top = 8.dp))
                         }
                     }
-
-                    Spacer(Modifier.weight(1f))
-                    Text("pm install --bypass-low-target-sdk-block", color = Muted, fontSize = 11.sp)
-                    Text("Tango Installer • experimental", color = Muted.copy(alpha = .65f), fontSize = 11.sp)
+                    Spacer(Modifier.height(12.dp))
+                    Text("Tango32 • experimental • no system partition writes", color = Muted.copy(alpha = .65f), fontSize = 11.sp)
                 }
             }
-
             if (confirm && selectedUri != null) {
-                AlertDialog(
-                    onDismissRequest = { confirm = false },
-                    containerColor = Color(0xFF1A211A),
-                    title = {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (apkIcon != null) {
-                                androidx.compose.foundation.Image(
-                                    bitmap = drawableToBitmap(apkIcon!!),
-                                    contentDescription = null,
-                                    modifier = Modifier.size(48.dp)
-                                )
-                            } else {
-                                Icon(Icons.Default.Android, null, tint = Accent, modifier = Modifier.size(48.dp))
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            Text(apkName, fontSize = 19.sp, color = MainText)
-                        }
-                    },
-                    text = {
-                        Column {
-                            Text("Установить приложение?", color = MainText)
-                            if (apkPackage.isNotBlank()) {
-                                Spacer(Modifier.height(5.dp))
-                                Text(apkPackage, fontSize = 12.sp, color = Muted)
-                            }
-                        }
-                    },
-                    confirmButton = {
-                        TextButton(onClick = {
-                            confirm = false
-                            installing = true
-                            finished = false
-                            scope.launch {
-                                val outcome = installUri(selectedUri!!)
-                                success = outcome.first
-                                resultText = outcome.second
-                                installing = false
-                                finished = true
-                            }
-                        }) { Text("Установить", color = Accent) }
-                    },
-                    dismissButton = {
-                        TextButton(onClick = { confirm = false }) { Text("Отмена", color = Accent) }
-                    }
+                AlertDialog(onDismissRequest = { confirm = false }, containerColor = Panel,
+                    title = { Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (apkIcon != null) androidx.compose.foundation.Image(bitmap = drawableToBitmap(apkIcon!!), contentDescription = null, modifier = Modifier.size(44.dp))
+                        else Icon(Icons.Default.Android, null, tint = Accent, modifier = Modifier.size(44.dp))
+                        Spacer(Modifier.width(10.dp)); Text(apkName, color = MainText)
+                    } },
+                    text = { Column { Text("Установить APK как обычное приложение?", color = MainText); if (apkPackage.isNotBlank()) Text(apkPackage, color = Muted, fontSize = 12.sp) } },
+                    confirmButton = { TextButton(onClick = { confirm = false; installing = true; scope.launch {
+                        val outcome = installUri(selectedUri!!)
+                        success = outcome.first; resultText = outcome.second; installing = false; finished = true
+                    } }) { Text("Установить", color = Accent) },
+                    dismissButton = { TextButton(onClick = { confirm = false }) { Text("Отмена", color = Accent) } }
                 )
             }
-
-            if (installing) {
-                AlertDialog(
-                    onDismissRequest = {},
-                    containerColor = Color(0xFF1A211A),
-                    title = { Text(apkName, color = MainText) },
-                    text = {
-                        Column {
-                            Text("Установка…", color = MainText)
-                            Spacer(Modifier.height(18.dp))
-                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = Accent)
-                        }
-                    },
-                    confirmButton = {}
-                )
-            }
+            if (installing) AlertDialog(onDismissRequest = {}, containerColor = Panel, title = { Text(apkName, color = MainText) }, text = { Column {
+                Text("Установка…", color = MainText); Spacer(Modifier.height(15.dp)); LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = Accent)
+            } }, confirmButton = {})
         }
     }
 
@@ -241,32 +238,24 @@ class MainActivity : ComponentActivity() {
         var staged: File? = null
         try {
             staged = File(cacheDir, "selected-install.apk")
-            contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(staged).use { output -> input.copyTo(output) }
-            } ?: return@withContext false to "Не удалось прочитать выбранный APK."
-
+            contentResolver.openInputStream(uri)?.use { input -> FileOutputStream(staged).use { output -> input.copyTo(output) } }
+                ?: return@withContext false to "Не удалось прочитать APK."
             val remote = "/data/local/tmp/tango-installer-${System.currentTimeMillis()}.apk"
             val source = staged.absolutePath.replace("'", "'\\''")
             val target = remote.replace("'", "'\\''")
-            val command = "cp '$source' '$target' && chmod 0644 '$target' && (restorecon '$target' 2>/dev/null || true) && pm install --bypass-low-target-sdk-block -r '$target'; code=\$?; rm -f '$target'; exit \$code"
+            val command = "cp '$source' '$target' && chmod 0644 '$target' && (restorecon '$target' 2>/dev/null || true) && pm install -r '$target'; code=\$?; rm -f '$target'; exit \$code"
             val process = ProcessBuilder("su", "-c", command).redirectErrorStream(true).start()
             val output = process.inputStream.bufferedReader().readText()
             val exit = process.waitFor()
             val ok = exit == 0 && output.contains("Success")
-            (ok to (output.trim().ifBlank { if (ok) "Success" else "Installer exited with code $exit" }))
-        } catch (e: Exception) {
-            false to ("Ошибка: ${e.message ?: e.javaClass.simpleName}")
-        } finally {
-            staged?.delete()
-        }
+            ok to output.trim().ifBlank { if (ok) "Success" else "Installer exit code $exit" }
+        } catch (e: Exception) { false to ("Ошибка: ${e.message ?: e.javaClass.simpleName}") }
+        finally { staged?.delete() }
     }
 }
 
 private fun drawableToBitmap(drawable: Drawable): androidx.compose.ui.graphics.ImageBitmap {
-    val bmp = android.graphics.Bitmap.createBitmap(
-        maxOf(1, drawable.intrinsicWidth), maxOf(1, drawable.intrinsicHeight),
-        android.graphics.Bitmap.Config.ARGB_8888
-    )
+    val bmp = android.graphics.Bitmap.createBitmap(maxOf(1, drawable.intrinsicWidth), maxOf(1, drawable.intrinsicHeight), android.graphics.Bitmap.Config.ARGB_8888)
     val canvas = android.graphics.Canvas(bmp)
     drawable.setBounds(0, 0, canvas.width, canvas.height)
     drawable.draw(canvas)
