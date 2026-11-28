@@ -163,7 +163,7 @@ class MainActivity : ComponentActivity() {
                         }
                         if (koUrl.isBlank() || koSha.isBlank() || kernelUrl.isBlank()) error("Release missing module/checksum/kernel metadata")
                         val releaseKernel = URL(kernelUrl).openConnection().apply { connectTimeout = 15000; readTimeout = 15000 }.getInputStream().bufferedReader().use { it.readText().trim() }
-                        val localResult = runRoot("p=$(find /data/adb/modules /data/adb/modules_update -type f -name tango32.ko 2>/dev/null | head -n 1); [ -n "\${'$'}p" ] && sha256sum "\${'$'}p" || echo MODULE_NOT_FOUND")
+                        val localResult = runRoot("p=$(find /data/adb/modules /data/adb/modules_update -type f -name tango32.ko 2>/dev/null | head -n 1); [ -n \"\$p\" ] && sha256sum \"\$p\" || echo MODULE_NOT_FOUND")
                         val localSha = localResult.second.lineSequence().firstOrNull()?.substringBefore(' ')?.trim().orEmpty()
                         Triple(koUrl to koSha, release.getString("tag_name") to releaseKernel, localSha) to null
                     } catch (e: Exception) { null to (e.message ?: "Update check error") }
