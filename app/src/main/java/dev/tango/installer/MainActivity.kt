@@ -38,6 +38,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.net.URL
+import org.json.JSONObject
+import java.security.MessageDigest
 
 private val Bg = Color(0xFF101410)
 private val Panel = Color(0xFF1B241C)
@@ -69,6 +72,14 @@ class MainActivity : ComponentActivity() {
         var finished by remember { mutableStateOf(false) }
         var success by remember { mutableStateOf(false) }
         var resultText by remember { mutableStateOf("") }
+        var installedApps by remember { mutableStateOf(listOf<String>()) }
+        var updateState by remember { mutableStateOf("Не проверено") }
+        var latestKoUrl by remember { mutableStateOf("") }
+        var latestKoSha by remember { mutableStateOf("") }
+        var latestKernel by remember { mutableStateOf("") }
+        var latestTag by remember { mutableStateOf("") }
+        var updateAvailable by remember { mutableStateOf(false) }
+        var updateBusy by remember { mutableStateOf(false) }
 
         suspend fun runRoot(command: String): Pair<Int, String> = withContext(Dispatchers.IO) {
             try {
@@ -96,12 +107,19 @@ class MainActivity : ComponentActivity() {
                     echo
                     echo '--- Module log ---'
                     cat /data/local/tmp/tango32-ksu.log 2>/dev/null || true
+                    echo
+                    echo '--- Recent logcat Tango32 ---'
+                    logcat -d -t 250 2>/dev/null | grep -i tango32 | tail -n 80
+                    echo
+                    echo '--- Third-party installed apps ---'
+                    pm list packages -3 2>/dev/null | sed 's/^package://' | sort
                 """.trimIndent())
                 rootState = if (result.first == 0 && result.second.contains("ROOT_OK")) "Root доступ предоставлен" else "Root недоступен"
                 kernelRelease = result.second.lineSequence().firstOrNull { it.startsWith("KERNEL_RELEASE:") }?.substringAfter(":")?.trim().orEmpty().ifBlank { "—" }
                 moduleState = if (result.second.contains("MODULE_LOADED")) "Tango32 загружен" else if (result.second.contains("MODULE_NOT_LOADED")) "Tango32 не загружен" else "Не удалось определить"
                 modulePath = result.second.lineSequence().firstOrNull { it.startsWith("MODULE_PATH:") }?.substringAfter(":")?.trim().orEmpty().ifBlank { "—" }
                 logs = result.second.ifBlank { "Нет вывода (код ${result.first})" }
+                installedApps = result.second.substringAfter("--- Third-party installed apps ---", "").lineSequence().map { it.trim() }.filter { it.isNotBlank() && !it.startsWith("---") }.distinct().sorted()
                 busy = false
             }
         }
@@ -123,6 +141,54 @@ class MainActivity : ComponentActivity() {
                 logs = (if (result.first == 0) "Команда выполнена." else "Команда завершилась с кодом ${result.first}.") + "\n" + result.second
                 busy = false
                 refresh()
+            }
+        }
+
+        fun checkUpdate() {
+            if (updateBusy) return
+            updateBusy = true
+            scope.launch {
+                val data = withContext(Dispatchers.IO) {
+                    try {
+                        val jsonText = URL("https://api.github.com/repos/NEXTDROIDER/tango32-android-ksu/releases/latest").openConnection().apply { connectTimeout=15000; readTimeout=15000 }.getInputStream().bufferedReader().use { it.readText() }
+                        val release = JSONObject(jsonText); val assets = release.getJSONArray("assets")
+                        var koUrl = ""; var koSha = ""; var kernelUrl = ""
+                        for (i in 0 until assets.length()) { val a=assets.getJSONObject(i); when(a.getString("name")) { "tango32.ko" -> { koUrl=a.getString("browser_download_url"); koSha=a.optString("digest").removePrefix("sha256:") }; "kernel-release.txt" -> kernelUrl=a.getString("browser_download_url") } }
+                        if (koUrl.isBlank() || koSha.isBlank() || kernelUrl.isBlank()) error("Release missing module/checksum/kernel metadata")
+                        val releaseKernel=URL(kernelUrl).openConnection().apply { connectTimeout=15000; readTimeout=15000 }.getInputStream().bufferedReader().use { it.readText().trim() }
+                        val local=runRoot("p=$(find /data/adb/modules /data/adb/modules_update -type f -name tango32.ko 2>/dev/null | head -n 1); [ -n \\"$p\\" ] && sha256sum \\"$p\\" || echo MODULE_NOT_FOUND")
+                        val localSha=local.second.lineSequence().firstOrNull()?.substringBefore(' ')?.trim().orEmpty()
+                        Triple(koUrl to koSha, release.tag_name to releaseKernel, localSha)
+                    } catch(e:Exception) { null to (e.message ?: "Update check error") }
+                }
+                if(data.first != null) {
+                    latestKoUrl=data.first.first; latestKoSha=data.first.second; latestTag=data.second.first; latestKernel=data.second.second
+                    updateAvailable=data.third != latestKoSha
+                    updateState=when { latestKernel != kernelRelease -> "Новая сборка для ядра $latestKernel; текущее $kernelRelease. Не устанавливаю несовместимую версию."; data.third == "MODULE_NOT_FOUND" -> "Release $latestTag найден, локальный модуль не обнаружен."; updateAvailable -> "Есть обновление $latestTag: SHA256 отличается."; else -> "Модуль актуален: SHA256 совпадает." }
+                } else updateState="Ошибка проверки: ${data.second}"
+                updateBusy=false
+            }
+        }
+        fun downloadUpdate() {
+            if(updateBusy || latestKoUrl.isBlank() || latestKernel != kernelRelease) return
+            updateBusy=true
+            scope.launch {
+                val msg=withContext(Dispatchers.IO) {
+                    var tmp:File?=null
+                    try {
+                        tmp=File(cacheDir,"tango32-update.ko")
+                        URL(latestKoUrl).openConnection().apply { connectTimeout=30000; readTimeout=60000 }.getInputStream().use { input -> FileOutputStream(tmp).use { input.copyTo(it) } }
+                        val sha=MessageDigest.getInstance("SHA-256").digest(tmp.readBytes()).joinToString("") { "%02x".format(it) }
+                        if(!sha.equals(latestKoSha,true)) error("SHA256 mismatch. File discarded.")
+                        val find=runRoot("find /data/adb/modules /data/adb/modules_update -type f -name tango32.ko 2>/dev/null | head -n 1")
+                        val target=find.second.trim(); if(target.isBlank()) error("Module file not found in KernelSU module folders")
+                        val src=tmp.absolutePath.replace("'", "'\\''"); val dst=target.replace("'", "'\\''")
+                        val apply=runRoot("cp '$src' '$dst.new' && chmod 0644 '$dst.new' && mv '$dst.new' '$dst' && echo UPDATE_OK")
+                        if(apply.first!=0 || !apply.second.contains("UPDATE_OK")) error(apply.second)
+                        "Downloaded and SHA256 verified. Replaced $target; reboot to load the new module."
+                    } catch(e:Exception) { "Update error: ${e.message ?: e.javaClass.simpleName}" } finally { tmp?.delete() }
+                }
+                updateState=msg; logs=msg; updateBusy=false; refresh()
             }
         }
 
@@ -184,6 +250,26 @@ class MainActivity : ComponentActivity() {
                     OutlinedButton(onClick = { refresh() }, enabled = !busy, modifier = Modifier.fillMaxWidth().height(50.dp), shape = RoundedCornerShape(15.dp)) {
                         Icon(Icons.Default.Refresh, null); Spacer(Modifier.width(8.dp)); Text("Обновить статус и логи")
                     }
+                    Spacer(Modifier.height(14.dp))
+                    Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(16.dp)) {
+                            Text("Tango32 updates", fontWeight = FontWeight.Bold, color = MainText)
+                            Text(updateState, color = Muted, fontSize = 13.sp)
+                            Button(onClick = { checkUpdate() }, enabled = !updateBusy, modifier = Modifier.fillMaxWidth()) { Text("Check GitHub Releases") }
+                            if(updateAvailable && latestKernel == kernelRelease) OutlinedButton(onClick={downloadUpdate()}, enabled=!updateBusy, modifier=Modifier.fillMaxWidth()) { Text("Download and update tango32.ko (SHA256)") }
+                            Text("Only updates matching the exact running kernel release. Verified checksum before replacing; reboot needed.", color=Muted, fontSize=11.sp)
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(16.dp)) {
+                            Text("Installed user apps (${installedApps.size})", fontWeight=FontWeight.Bold, color=MainText)
+                            if(installedApps.isEmpty()) Text("Refresh status to populate the list.", color=Muted)
+                            else installedApps.take(80).forEach { Text(it, color=Muted, fontSize=12.sp) }
+                            if(installedApps.size>80) Text("… and ${installedApps.size-80} more", color=Muted, fontSize=11.sp)
+                        }
+                    }
+
                     Spacer(Modifier.height(14.dp))
                     Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(16.dp)) {
